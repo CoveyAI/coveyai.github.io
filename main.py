@@ -118,7 +118,8 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id TEXT NOT NULL,
                 source_url TEXT,
-                original_file_id TEXT NOT NULL,
+                original_file_id TEXT NOT NULL DEFAULT '',
+                original_video_blob BLOB,
                 processed_file_id TEXT,
                 processed_video_blob BLOB,
                 original_size INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +133,8 @@ def init_db():
         columns = {row["name"] for row in db.execute("PRAGMA table_info(media_files)").fetchall()}
         if "processed_video_blob" not in columns:
             db.execute("ALTER TABLE media_files ADD COLUMN processed_video_blob BLOB")
+        if "original_video_blob" not in columns:
+            db.execute("ALTER TABLE media_files ADD COLUMN original_video_blob BLOB")
         db.execute("CREATE INDEX IF NOT EXISTS idx_media_chat_created ON media_files(chat_id, created_at DESC)")
 
 
@@ -898,34 +901,11 @@ async def download_authorized_media_url(url):
 
 
 async def save_media_from_direct_url(chat_id, url):
-    """Fetch an allowlisted direct media URL, send it to Telegram, and store its file_id."""
-    await telegram_send_message(chat_id, "⏳ Получаю видео по прямой ссылке…")
+    """Download an authorized direct video URL and process it automatically."""
+    await telegram_send_message(chat_id, "⏳ Получаю видео по ссылке и автоматически начинаю обработку…")
     video_bytes = await download_authorized_media_url(url)
-    workflow = get_workflow(chat_id)
-    source_url = workflow["source_url"] if workflow else url
-    suffix = Path(urlparse(url).path).suffix.lower()
-    file_types = {
-        ".mp4": ("video/mp4", "coveyai_source.mp4"),
-        ".mov": ("video/quicktime", "coveyai_source.mov"),
-        ".webm": ("video/webm", "coveyai_source.webm"),
-    }
-    content_type, filename = file_types.get(suffix, ("application/octet-stream", "coveyai_source.bin"))
-    sent = await telegram_send_document_bytes(
-        chat_id,
-        video_bytes,
-        filename,
-        content_type,
-        "✅ Исходный видеофайл получен. Проверьте, что это ваш ролик или материал с разрешением. Теперь нажмите «✨ Обработать видео»."
-    )
-    sent_video = sent.get("document") or sent.get("video") or {}
-    file_id = sent_video.get("file_id")
-    if not file_id:
-        raise RuntimeError("Telegram не вернул file_id полученного видео.")
-    media_id = save_media_file(chat_id, file_id, len(video_bytes), source_url=source_url)
-    await telegram_send_message(
-        chat_id,
-        f"✅ Исходный файл сохранён в «📁 Мои файлы» под номером #{media_id}. Нажмите «✨ Обработать видео»."
-    )
+    media_id = save_media_blob(chat_id, video_bytes, source_url=url)
+    await process_latest_video(chat_id)
 
 
 def get_media(chat_id, media_id):
@@ -954,6 +934,22 @@ def save_media_file(chat_id, file_id, file_size, source_url=None):
                (chat_id, source_url, original_file_id, original_size, status, created_at)
                VALUES (?, ?, ?, ?, 'uploaded', ?)""",
             (str(chat_id), source_url, file_id, int(file_size or 0), now),
+        )
+        media_id = cursor.lastrowid
+    set_workflow(chat_id, "ready_process", source_url=source_url, media_id=media_id)
+    return media_id
+
+
+def save_media_blob(chat_id, video_bytes, source_url=None):
+    """Store authorized source bytes privately in SQLite and prepare automatic processing."""
+    now = int(time.time())
+    with db_connect() as db:
+        cursor = db.execute(
+            """INSERT INTO media_files
+               (chat_id, source_url, original_file_id, original_video_blob,
+                original_size, status, created_at)
+               VALUES (?, ?, '', ?, ?, 'uploaded', ?)""",
+            (str(chat_id), source_url, sqlite3.Binary(video_bytes), len(video_bytes), now),
         )
         media_id = cursor.lastrowid
     set_workflow(chat_id, "ready_process", source_url=source_url, media_id=media_id)
@@ -1125,7 +1121,10 @@ async def process_latest_video(chat_id):
 
     await telegram_send_message(chat_id, "⏳ Обрабатываю видео…")
     try:
-        original = await telegram_download_file(media["original_file_id"])
+        if media["original_video_blob"] is not None:
+            original = bytes(media["original_video_blob"])
+        else:
+            original = await telegram_download_file(media["original_file_id"])
         processed = await asyncio.to_thread(transcode_video, original)
         # Keep the processed MP4 in the database; don't send it until the user chooses.
         with db_connect() as db:
@@ -1365,7 +1364,7 @@ async def handle_telegram_message(message):
             set_workflow(chat_id, "waiting_video_file", source_url=text_value)
             await telegram_send_message(
                 chat_id,
-                "✅ Ссылка TikTok сохранена как ссылка на выбранный ролик.\n\nЧтобы обработать видео по ссылке, пришлите прямой HTTPS-адрес самого файла (.mp4, .mov или .webm) из вашего хранилища. Поддерживаются прямые файлы из Google Cloud Storage, Dropbox direct download, Cloudinary и Firebase Storage. Для собственного домена добавьте его в MEDIA_URL_ALLOWED_HOSTS на Render. Обычная ссылка страницы TikTok не является видеофайлом: официальный Display API возвращает сведения и embed-представление, но не исходный MP4. Используйте только свои видео или материалы с разрешением.",
+                "✅ Ссылка TikTok сохранена как ссылка на выбранный ролик.\n\nЧтобы обработать видео по ссылке, пришлите прямой HTTPS-адрес самого файла (.mp4, .mov или .webm) из вашего хранилища. Поддерживаются прямые файлы из Google Cloud Storage, Dropbox direct download, Cloudinary и Firebase Storage. Для собственного домена добавьте его в MEDIA_URL_ALLOWED_HOSTS на Render. Сама страница TikTok не предоставляет боту исходный MP4 через официальный Display API. Автоматическая обработка сработает, если отправить прямую HTTPS-ссылку на свой/разрешённый MP4, MOV или WEBM с доверенного домена. Используйте только свои видео или материалы с разрешением.",
                 telegram_main_keyboard(),
             )
         elif is_allowed_media_url(text_value):
