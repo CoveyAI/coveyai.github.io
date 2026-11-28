@@ -1296,9 +1296,10 @@ async def handle_uploaded_video(message, chat_id):
     media_id = save_media_file(chat_id, file_id, file_size, source_url=source_url)
     await telegram_send_message(
         chat_id,
-        f"✅ Видео сохранено в «Мои файлы» под номером #{media_id}.\n\nКогда будете готовы, нажмите «✨ Обработать видео». Используйте только собственные ролики или материалы, на которые у вас есть разрешение.",
+        f"✅ Видео сохранено в «Мои файлы» под номером #{media_id}.\n\n⏳ Сейчас автоматически начну обработку. Используйте только собственные ролики или материалы, на которые у вас есть разрешение.",
         telegram_main_keyboard(),
     )
+    await process_latest_video(chat_id)
     return True
 
 
