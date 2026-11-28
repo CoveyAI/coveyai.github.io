@@ -120,6 +120,7 @@ def init_db():
                 source_url TEXT,
                 original_file_id TEXT NOT NULL,
                 processed_file_id TEXT,
+                processed_video_blob BLOB,
                 original_size INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'uploaded',
                 created_at INTEGER NOT NULL,
@@ -128,6 +129,9 @@ def init_db():
                 publish_id TEXT
             )
         """)
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(media_files)").fetchall()}
+        if "processed_video_blob" not in columns:
+            db.execute("ALTER TABLE media_files ADD COLUMN processed_video_blob BLOB")
         db.execute("CREATE INDEX IF NOT EXISTS idx_media_chat_created ON media_files(chat_id, created_at DESC)")
 
 
@@ -582,11 +586,12 @@ DEFAULT_MEDIA_URL_ALLOWED_HOSTS = {
     "res.cloudinary.com",
     "firebasestorage.googleapis.com",
 }
-MEDIA_URL_ALLOWED_HOSTS = DEFAULT_MEDIA_URL_ALLOWED_HOSTS | {
+CUSTOM_MEDIA_URL_ALLOWED_HOSTS = {
     item.strip().lower().lstrip(".").rstrip(".")
     for item in os.getenv("MEDIA_URL_ALLOWED_HOSTS", "").split(",")
     if item.strip()
 }
+MEDIA_URL_ALLOWED_HOSTS = DEFAULT_MEDIA_URL_ALLOWED_HOSTS | CUSTOM_MEDIA_URL_ALLOWED_HOSTS
 
 
 def telegram_main_keyboard():
@@ -601,6 +606,67 @@ def telegram_main_keyboard():
         "resize_keyboard": True,
         "is_persistent": True,
     }
+
+
+def processed_video_actions_keyboard(media_id):
+    return {
+        "inline_keyboard": [[
+            {"text": "🚀 Опубликовать в TikTok", "callback_data": f"publish:{int(media_id)}"},
+            {"text": "📤 Отправить видео сюда", "callback_data": f"sendvideo:{int(media_id)}"},
+        ]]
+    }
+
+
+async def telegram_answer_callback(callback_query_id, text=""):
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    await telegram_api("answerCallbackQuery", {
+        "callback_query_id": callback_query_id,
+        "text": text[:180],
+        "show_alert": False,
+    })
+
+
+async def send_processed_video_to_chat(chat_id, media_id):
+    media = get_media(chat_id, media_id)
+    if not media or not media["processed_video_blob"]:
+        await telegram_send_message(chat_id, "Готовый видеофайл не найден. Обработайте ролик ещё раз.", telegram_main_keyboard())
+        return
+    video_bytes = bytes(media["processed_video_blob"])
+    await telegram_send_video_bytes(
+        chat_id, video_bytes,
+        "✅ Вот готовый MP4-файл. Сохраните его или отправьте дальше.",
+    )
+    await telegram_send_message(chat_id, "Видео отправлено. Вы можете скачать его из этого сообщения.")
+
+
+async def handle_telegram_callback(callback_query, background_tasks):
+    callback_id = callback_query.get("id")
+    data = (callback_query.get("data") or "").strip()
+    message = callback_query.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    if not callback_id or not chat_id:
+        return
+    try:
+        action, raw_id = data.split(":", 1)
+        media_id = int(raw_id)
+    except (ValueError, TypeError):
+        await telegram_answer_callback(callback_id, "Некорректная кнопка")
+        return
+
+    media = get_media(chat_id, media_id)
+    if not media:
+        await telegram_answer_callback(callback_id, "Видео не найдено")
+        return
+
+    if action == "publish":
+        await telegram_answer_callback(callback_id, "Начинаю передачу в TikTok")
+        background_tasks.add_task(publish_media_by_id, chat_id, media_id, True)
+    elif action == "sendvideo":
+        await telegram_answer_callback(callback_id, "Отправляю MP4")
+        background_tasks.add_task(send_processed_video_to_chat, chat_id, media_id)
+    else:
+        await telegram_answer_callback(callback_id, "Неизвестное действие")
 
 
 def telegram_accounts_keyboard():
@@ -874,7 +940,7 @@ def get_latest_media(chat_id, needs_processing=False):
     query = "SELECT * FROM media_files WHERE chat_id = ?"
     args = [str(chat_id)]
     if needs_processing:
-        query += " AND processed_file_id IS NULL"
+        query += " AND processed_file_id IS NULL AND processed_video_blob IS NULL"
     query += " ORDER BY id DESC LIMIT 1"
     with db_connect() as db:
         return db.execute(query, args).fetchone()
@@ -912,7 +978,7 @@ async def telegram_set_webhook():
     try:
         await telegram_api("setWebhook", {
             "url": PUBLIC_BASE_URL + TELEGRAM_WEBHOOK_PATH,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
             "drop_pending_updates": False,
         })
     except Exception as exc:
@@ -1037,12 +1103,16 @@ async def process_latest_video(chat_id):
     media = None
     if workflow and workflow["media_id"]:
         media = get_media(chat_id, workflow["media_id"])
-    if not media or media["processed_file_id"]:
+    if not media or media["processed_file_id"] or media["processed_video_blob"]:
         media = get_latest_media(chat_id, needs_processing=True)
     if not media:
         latest = get_latest_media(chat_id)
-        if latest and latest["processed_file_id"]:
-            await telegram_send_message(chat_id, "Последнее видео уже обработано. Нажмите «🚀 Опубликовать видео» или отправьте новое видео.", telegram_main_keyboard())
+        if latest and (latest["processed_file_id"] or latest["processed_video_blob"]):
+            await telegram_send_message(
+                chat_id,
+                "Последнее видео уже обработано. Выберите «Опубликовать» или «Отправить видео сюда» под сообщением о готовности.",
+                telegram_main_keyboard(),
+            )
         else:
             previous_source = workflow["source_url"] if workflow else None
             set_workflow(chat_id, "waiting_video_file", source_url=previous_source)
@@ -1053,29 +1123,21 @@ async def process_latest_video(chat_id):
             )
         return
 
-    await telegram_send_message(chat_id, "⏳ Готовлю видео: привожу к вертикальному формату 9:16, сохраняю весь кадр и перекодирую в MP4…")
+    await telegram_send_message(chat_id, "⏳ Обрабатываю видео…")
     try:
         original = await telegram_download_file(media["original_file_id"])
         processed = await asyncio.to_thread(transcode_video, original)
-        sent = await telegram_send_video_bytes(
-            chat_id,
-            processed,
-            "✅ Готово! Это подготовленная версия вашего видео. Проверьте результат перед публикацией.",
-        )
-        sent_video = sent.get("video") or sent.get("document") or {}
-        processed_file_id = sent_video.get("file_id")
-        if not processed_file_id:
-            raise RuntimeError("Telegram не вернул file_id обработанного видео")
+        # Keep the processed MP4 in the database; don't send it until the user chooses.
         with db_connect() as db:
             db.execute(
-                "UPDATE media_files SET processed_file_id = ?, status = 'processed', processed_at = ? WHERE id = ? AND chat_id = ?",
-                (processed_file_id, int(time.time()), media["id"], str(chat_id)),
+                "UPDATE media_files SET processed_video_blob = ?, processed_file_id = NULL, status = 'processed', processed_at = ? WHERE id = ? AND chat_id = ?",
+                (sqlite3.Binary(processed), int(time.time()), media["id"], str(chat_id)),
             )
         set_workflow(chat_id, "ready_publish", source_url=media["source_url"], media_id=media["id"])
         await telegram_send_message(
             chat_id,
-            "Следующий шаг: посмотрите готовый ролик выше. Если всё устраивает, нажмите «🚀 Опубликовать видео». Файл также сохранён в «📁 Мои файлы».",
-            telegram_main_keyboard(),
+            "✅ Видео обработано!\n\nВыберите, что сделать дальше:",
+            processed_video_actions_keyboard(media["id"]),
         )
     except Exception as exc:
         print(f"Video processing error for chat {chat_id}: {exc}")
@@ -1083,6 +1145,18 @@ async def process_latest_video(chat_id):
 
 
 async def publish_latest_processed_video(chat_id, announce=True):
+    with db_connect() as db:
+        media = db.execute(
+            "SELECT id FROM media_files WHERE chat_id = ? AND (processed_file_id IS NOT NULL OR processed_video_blob IS NOT NULL) AND published_at IS NULL ORDER BY id DESC LIMIT 1",
+            (str(chat_id),),
+        ).fetchone()
+    if not media:
+        await telegram_send_message(chat_id, "Пока нет готового видео для публикации.", telegram_main_keyboard())
+        return
+    await publish_media_by_id(chat_id, media["id"], announce)
+
+
+async def publish_media_by_id(chat_id, media_id, announce=True):
     open_id = get_telegram_open_id(chat_id)
     if not open_id:
         await telegram_send_message(chat_id, "Сначала подключите TikTok: «👤 Мои аккаунты» → «➕ Добавить аккаунт» → «TikTok».", telegram_main_keyboard())
@@ -1090,8 +1164,8 @@ async def publish_latest_processed_video(chat_id, announce=True):
 
     with db_connect() as db:
         media = db.execute(
-            "SELECT * FROM media_files WHERE chat_id = ? AND processed_file_id IS NOT NULL AND published_at IS NULL ORDER BY id DESC LIMIT 1",
-            (str(chat_id),),
+            "SELECT * FROM media_files WHERE id = ? AND chat_id = ? AND (processed_file_id IS NOT NULL OR processed_video_blob IS NOT NULL) AND published_at IS NULL",
+            (int(media_id), str(chat_id)),
         ).fetchone()
         today_start = int(time.time()) - (int(time.time()) % 86400)
         today_count = db.execute(
@@ -1123,7 +1197,11 @@ async def publish_latest_processed_video(chat_id, announce=True):
     try:
         if announce:
             await telegram_send_message(chat_id, "⏳ Отправляю подготовленное видео в TikTok Inbox…")
-        content = await telegram_download_file(media["processed_file_id"])
+        content = (
+            bytes(media["processed_video_blob"])
+            if media["processed_video_blob"] is not None
+            else await telegram_download_file(media["processed_file_id"])
+        )
         publish_id = await upload_video_bytes(open_id, content, "video/mp4")
         now = int(time.time())
         with db_connect() as db:
@@ -1172,7 +1250,7 @@ async def show_my_files(chat_id):
         lines.append(f"\n#{row['id']} · {stamp}\nСтатус: {status_names.get(row['status'], row['status'])}")
         if row["source_url"]:
             lines.append("Ссылка: " + row["source_url"][:250])
-    lines.append("\nВидео хранятся в Telegram, а CoveyAI сохраняет их file_id и статус в своей базе данных.")
+    lines.append("\nИсходные файлы хранятся в Telegram, а готовые MP4 — в базе данных CoveyAI.")
     await telegram_send_message(chat_id, "\n".join(lines), telegram_main_keyboard())
 
 
@@ -1180,7 +1258,7 @@ async def show_stats(chat_id):
     since = int(time.time()) - (int(time.time()) % 86400)
     with db_connect() as db:
         total_files = db.execute("SELECT COUNT(*) AS n FROM media_files WHERE chat_id = ?", (str(chat_id),)).fetchone()["n"]
-        processed = db.execute("SELECT COUNT(*) AS n FROM media_files WHERE chat_id = ? AND processed_file_id IS NOT NULL", (str(chat_id),)).fetchone()["n"]
+        processed = db.execute("SELECT COUNT(*) AS n FROM media_files WHERE chat_id = ? AND (processed_file_id IS NOT NULL OR processed_video_blob IS NOT NULL)", (str(chat_id),)).fetchone()["n"]
         sent_total = db.execute("SELECT COUNT(*) AS n FROM telegram_uploads WHERE chat_id = ?", (str(chat_id),)).fetchone()["n"]
         sent_today = db.execute("SELECT COUNT(*) AS n FROM telegram_uploads WHERE chat_id = ? AND created_at >= ?", (str(chat_id), since)).fetchone()["n"]
     await telegram_send_message(
@@ -1386,6 +1464,11 @@ async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
     if not TELEGRAM_BOT_TOKEN:
         raise HTTPException(503, "Telegram bot is not configured")
     update = await request.json()
+    callback_query = update.get("callback_query")
+    if callback_query:
+        await handle_telegram_callback(callback_query, background_tasks)
+        return {"ok": True}
+
     message = update.get("message")
     if message:
         text_value = (message.get("text") or "").strip()
