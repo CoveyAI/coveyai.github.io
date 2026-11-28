@@ -1114,7 +1114,7 @@ async def process_latest_video(chat_id):
             set_workflow(chat_id, "waiting_video_file", source_url=previous_source)
             await telegram_send_message(
                 chat_id,
-                "Сначала отправьте сюда исходный видеофайл MP4, MOV или WEBM размером до 20 МБ. Используйте своё видео или материал, на который у вас есть разрешение. Затем нажмите «✨ Обработать видео».",
+                "Пока не вижу загруженного видеофайла. Отправьте сюда свой MP4, MOV или WEBM размером до 20 МБ как видео или как файл. Как только файл поступит, CoveyAI автоматически начнёт обработку — кнопку нажимать не нужно.",
                 telegram_main_keyboard(),
             )
         return
@@ -1267,26 +1267,52 @@ async def show_stats(chat_id):
     )
 
 
-async def handle_uploaded_video(message, chat_id):
+async def handle_uploaded_video(message, chat_id, background_tasks=None):
+    """Recognize Telegram videos sent either as video or as a document.
+
+    Some Telegram clients label a video document as application/octet-stream,
+    so the file extension must be checked as well as MIME type.
+    """
     video = message.get("video")
     document = message.get("document")
     file_id = None
     file_size = 0
     mime_type = "video/mp4"
+    file_name = ""
+
     if video:
         file_id = video.get("file_id")
-        file_size = video.get("file_size", 0)
-        mime_type = video.get("mime_type") or "video/mp4"
-    elif document and (document.get("mime_type") or "").startswith("video/"):
-        file_id = document.get("file_id")
-        file_size = document.get("file_size", 0)
-        mime_type = document.get("mime_type")
+        file_size = video.get("file_size", 0) or 0
+        mime_type = (video.get("mime_type") or "video/mp4").lower()
+        file_name = video.get("file_name") or ""
+    elif document:
+        file_name = (document.get("file_name") or "").lower()
+        supplied_mime = (document.get("mime_type") or "").lower()
+        ext = Path(file_name).suffix.lower()
+        extension_types = {
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
+            ".mkv": "video/x-matroska",
+        }
+        inferred_mime = extension_types.get(ext, "")
+        if supplied_mime.startswith("video/") or inferred_mime:
+            file_id = document.get("file_id")
+            file_size = document.get("file_size", 0) or 0
+            mime_type = supplied_mime if supplied_mime.startswith("video/") else inferred_mime
 
     if not file_id:
         return False
-    if mime_type not in {"video/mp4", "video/quicktime", "video/webm", "video/x-matroska"}:
-        await telegram_send_message(chat_id, "Поддерживаются видео MP4, MOV или WEBM. Отправьте видео как файл, если Telegram не распознал его.", telegram_main_keyboard())
+
+    allowed_types = {"video/mp4", "video/quicktime", "video/webm", "video/x-matroska"}
+    if mime_type not in allowed_types:
+        await telegram_send_message(
+            chat_id,
+            "Не удалось определить формат видео. Отправьте MP4, MOV или WEBM как видео либо как файл с расширением .mp4, .mov или .webm.",
+            telegram_main_keyboard(),
+        )
         return True
+
     if file_size and file_size > TELEGRAM_MAX_VIDEO_BYTES:
         await telegram_send_message(chat_id, "Файл больше 20 МБ. Для этой версии бота нужен ролик до 20 МБ.", telegram_main_keyboard())
         return True
@@ -1296,14 +1322,18 @@ async def handle_uploaded_video(message, chat_id):
     media_id = save_media_file(chat_id, file_id, file_size, source_url=source_url)
     await telegram_send_message(
         chat_id,
-        f"✅ Видео сохранено в «Мои файлы» под номером #{media_id}.\n\n⏳ Сейчас автоматически начну обработку. Используйте только собственные ролики или материалы, на которые у вас есть разрешение.",
+        f"✅ Видео получено и сохранено в «Мои файлы» под номером #{media_id}.\n\n⏳ Автоматически запускаю обработку. Нажимать «✨ Обработать видео» не нужно.",
         telegram_main_keyboard(),
     )
-    await process_latest_video(chat_id)
+
+    if background_tasks is not None:
+        background_tasks.add_task(process_latest_video, chat_id)
+    else:
+        await process_latest_video(chat_id)
     return True
 
 
-async def handle_telegram_message(message):
+async def handle_telegram_message(message, background_tasks=None):
     chat = message.get("chat", {})
     chat_id = chat.get("id")
     if not chat_id:
@@ -1311,7 +1341,7 @@ async def handle_telegram_message(message):
     text_value = (message.get("text") or "").strip()
 
     # Video uploads are stored first. They are never published automatically.
-    if await handle_uploaded_video(message, chat_id):
+    if await handle_uploaded_video(message, chat_id, background_tasks):
         return
 
     if text_value in ("/start", "/menu", "⬅️ Главное меню"):
@@ -1483,5 +1513,5 @@ async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
             # Fetch remote source in a background task to keep Telegram webhook responsive.
             background_tasks.add_task(receive_direct_media_url_job, chat_id, text_value)
         else:
-            await handle_telegram_message(message)
+            await handle_telegram_message(message, background_tasks)
     return {"ok": True}
